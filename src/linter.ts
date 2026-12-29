@@ -5,7 +5,10 @@ import type {
   RuleCategory,
   LintIssue,
   RuleSummary,
-  LintAuditResult
+  LintAuditResult,
+  VerificationEntry,
+  ParsedFrontmatter,
+  LintDocumentInput
 } from './types';
 
 export type {
@@ -14,7 +17,10 @@ export type {
   RuleCategory,
   LintIssue,
   RuleSummary,
-  LintAuditResult
+  LintAuditResult,
+  VerificationEntry,
+  ParsedFrontmatter,
+  LintDocumentInput
 };
 
 export const EXCLUDED_ORPHAN_DOCS = [
@@ -87,14 +93,537 @@ export function detectOrphanDocuments(
   return issues;
 }
 
+// ============================================================
+// OKF v0.3 汎用ライフサイクル規約（WIKI-007 〜 WIKI-010）
+// ============================================================
+
+function stripQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function parseInlineArray(value: string): string[] | null {
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) {
+    return null;
+  }
+  const inner = trimmed.slice(1, -1).trim();
+  if (!inner) return [];
+  return inner.split(',').map(item => stripQuotes(item));
+}
+
+function serializeYamlValue(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(v => serializeYamlValue(v)).join(', ')}]`;
+  }
+  if (typeof value === 'string') {
+    if (/^[a-zA-Z0-9_./:-]+$/.test(value) && !/^\d{4}-\d{2}-\d{2}/.test(value) && !/^\d+\.\d+$/.test(value)) {
+      return value;
+    }
+    return JSON.stringify(value);
+  }
+  if (typeof value === 'boolean' || typeof value === 'number') {
+    return String(value);
+  }
+  return JSON.stringify(value);
+}
+
+/**
+ * 簡易 YAML フロントマターパーサ（外部依存ゼロ / GAS互換）
+ * CRLF / LF / CR のいずれの改行にも耐える。
+ */
+export function parseFrontmatter(text: string): ParsedFrontmatter {
+  const empty: ParsedFrontmatter = {
+    hasFrontmatter: false,
+    raw: '',
+    eol: '\n',
+    fields: {}
+  };
+
+  const openMatch = /^---(\r\n|\r|\n)/.exec(text);
+  if (!openMatch) {
+    return empty;
+  }
+
+  const eol = openMatch[1];
+  const rest = text.slice(openMatch[0].length);
+  const closeRegex = /(^|\r\n|\r|\n)---(?=\r\n|\r|\n|$)/;
+  const closeMatch = closeRegex.exec(rest);
+  if (!closeMatch) {
+    return empty;
+  }
+
+  const raw = rest.slice(0, closeMatch.index);
+  const lines = raw.split(/\r\n|\r|\n/);
+  const fields: Record<string, unknown> = {};
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim() || line.trim().startsWith('#')) {
+      i++;
+      continue;
+    }
+
+    const topMatch = /^([A-Za-z0-9_.-]+):(?:\s*(.*))?$/.exec(line);
+    if (!topMatch) {
+      i++;
+      continue;
+    }
+
+    const key = topMatch[1];
+    const inlineVal = (topMatch[2] || '').trim();
+
+    if (inlineVal) {
+      const arr = parseInlineArray(inlineVal);
+      fields[key] = arr !== null ? arr : stripQuotes(inlineVal);
+      i++;
+      continue;
+    }
+
+    // ネストされたブロック（マップまたは配列）を読み込む
+    const blockLines: string[] = [];
+    let j = i + 1;
+    while (j < lines.length) {
+      const nextLine = lines[j];
+      if (!nextLine.trim()) {
+        blockLines.push(nextLine);
+        j++;
+        continue;
+      }
+      if (/^[ \t]+/.test(nextLine)) {
+        blockLines.push(nextLine);
+        j++;
+      } else {
+        break;
+      }
+    }
+
+    const nonEmpty = blockLines.filter(l => l.trim() && !l.trim().startsWith('#'));
+    if (nonEmpty.length === 0) {
+      fields[key] = '';
+    } else if (nonEmpty[0].trim().startsWith('- ')) {
+      const items: unknown[] = [];
+      let currentObj: Record<string, string> | null = null;
+      for (const bl of nonEmpty) {
+        const trimmed = bl.trim();
+        if (trimmed.startsWith('- ')) {
+          const itemRest = trimmed.slice(2).trim();
+          const kv = /^([A-Za-z0-9_.-]+):\s*(.*)$/.exec(itemRest);
+          if (kv) {
+            currentObj = { [kv[1]]: stripQuotes(kv[2]) };
+            items.push(currentObj);
+          } else {
+            currentObj = null;
+            items.push(stripQuotes(itemRest));
+          }
+        } else if (currentObj) {
+          const kv = /^([A-Za-z0-9_.-]+):\s*(.*)$/.exec(trimmed);
+          if (kv) {
+            currentObj[kv[1]] = stripQuotes(kv[2]);
+          }
+        }
+      }
+      fields[key] = items;
+    } else {
+      const obj: Record<string, string> = {};
+      for (const bl of nonEmpty) {
+        const kv = /^([A-Za-z0-9_.-]+):\s*(.*)$/.exec(bl.trim());
+        if (kv) {
+          obj[kv[1]] = stripQuotes(kv[2]);
+        }
+      }
+      fields[key] = obj;
+    }
+
+    i = j;
+  }
+
+  const generatedRaw = fields['generated'];
+  const generated =
+    generatedRaw && typeof generatedRaw === 'object' && !Array.isArray(generatedRaw)
+      ? (generatedRaw as { at?: string; [key: string]: unknown })
+      : undefined;
+
+  const verifiedRaw = fields['verified'];
+  const verified: VerificationEntry[] | undefined = Array.isArray(verifiedRaw)
+    ? verifiedRaw
+        .filter((v): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v))
+        .map(v => ({
+          by: String(v['by'] ?? v['actor'] ?? ''),
+          at: v['at'] !== undefined ? String(v['at']) : undefined
+        }))
+    : undefined;
+
+  const resourceRaw = fields['resource'];
+  const resource = Array.isArray(resourceRaw)
+    ? resourceRaw.map(v => String(v))
+    : typeof resourceRaw === 'string' && resourceRaw
+    ? resourceRaw
+    : undefined;
+
+  return {
+    hasFrontmatter: true,
+    raw,
+    eol,
+    fields,
+    generated,
+    verified,
+    status: typeof fields['status'] === 'string' ? fields['status'] : undefined,
+    resource,
+    superseded_by: typeof fields['superseded_by'] === 'string' ? fields['superseded_by'] : undefined
+  };
+}
+
+/**
+ * フロントマターの本文を分離して返す
+ */
+export function stripFrontmatter(text: string): string {
+  const openMatch = /^---(\r\n|\r|\n)/.exec(text);
+  if (!openMatch) return text;
+  const rest = text.slice(openMatch[0].length);
+  const closeMatch = /(^|\r\n|\r|\n)---(?=\r\n|\r|\n|$)/.exec(rest);
+  if (!closeMatch) return text;
+  return rest.slice(closeMatch.index + closeMatch[0].length);
+}
+
+/**
+ * WIKI-010: 未知キー非破壊フロントマター更新ヘルパー
+ * 既存のトップレベルキー順序・仕様外キー（例: x-custom-owner）・ネストブロック・コメントを一切失わずに更新する。
+ */
+export function updateFrontmatter(text: string, updates: Record<string, unknown>): string {
+  const openMatch = /^---(\r\n|\r|\n)/.exec(text);
+  if (!openMatch) {
+    const newLines = Object.entries(updates).map(([k, v]) => `${k}: ${serializeYamlValue(v)}`);
+    return `---\n${newLines.join('\n')}\n---\n${text}`;
+  }
+
+  const eol = openMatch[1];
+  const rest = text.slice(openMatch[0].length);
+  const closeMatch = /(^|\r\n|\r|\n)---(?=\r\n|\r|\n|$)/.exec(rest);
+  if (!closeMatch) {
+    return text;
+  }
+
+  const raw = rest.slice(0, closeMatch.index);
+  const body = rest.slice(closeMatch.index);
+  const lines = raw.split(/\r\n|\r|\n/);
+
+  const outLines: string[] = [];
+  const applied = new Set<string>();
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const topMatch = /^([A-Za-z0-9_.-]+):(?:\s*(.*))?$/.exec(line);
+    if (topMatch && Object.prototype.hasOwnProperty.call(updates, topMatch[1])) {
+      const key = topMatch[1];
+      applied.add(key);
+      outLines.push(`${key}: ${serializeYamlValue(updates[key])}`);
+      // 既存キーがブロック形式だった場合、その子行だけスキップ
+      i++;
+      while (i < lines.length && /^[ \t]+/.test(lines[i])) {
+        i++;
+      }
+      continue;
+    }
+    outLines.push(line);
+    i++;
+  }
+
+  for (const [key, value] of Object.entries(updates)) {
+    if (!applied.has(key)) {
+      outLines.push(`${key}: ${serializeYamlValue(value)}`);
+    }
+  }
+
+  return `---${eol}${outLines.join(eol)}${body}`;
+}
+
+function parseTimestamp(dateStr: string | undefined): number | null {
+  if (!dateStr) return null;
+  const parsed = Date.parse(dateStr);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+/**
+ * WIKI-007: 検証鮮度チェック (WARN)
+ * - generated.at が存在し、verified 配列内の human: アクターの検証がすべて verified.at < generated.at の場合、
+ *   現行ティアを human-reviewed 扱い不可（machine-confirmed / unverified 相当）として WARN を返す。
+ * - team: アクターのみの場合も human-reviewed 昇格不可として WARN を返す。
+ */
+export function checkVerificationFreshness(
+  frontmatter: ParsedFrontmatter,
+  docName: string
+): LintIssue[] {
+  const issues: LintIssue[] = [];
+  const generatedAtStr = frontmatter.generated?.at;
+  if (!generatedAtStr) {
+    return issues;
+  }
+
+  const generatedAt = parseTimestamp(generatedAtStr);
+  if (generatedAt === null) {
+    return issues;
+  }
+
+  const entries = frontmatter.verified || [];
+  const humanEntries = entries.filter(e => e.by.startsWith('human:'));
+  const teamEntries = entries.filter(e => e.by.startsWith('team:'));
+  const machineEntries = entries.filter(
+    e => !e.by.startsWith('human:') && !e.by.startsWith('team:') && e.by.length > 0
+  );
+
+  if (humanEntries.length > 0) {
+    const hasFreshHuman = humanEntries.some(e => {
+      const ts = parseTimestamp(e.at);
+      return ts !== null && ts >= generatedAt;
+    });
+    if (!hasFreshHuman) {
+      const hasMachine = machineEntries.length > 0;
+      const effectiveTier = hasMachine ? 'machine-confirmed' : 'unverified';
+      issues.push({
+        ruleId: 'WIKI-007',
+        docName,
+        category: 'VerificationFreshness',
+        status: 'WARN',
+        message: `human: 検証がすべて generated.at (${generatedAtStr}) より古いため、human-reviewed 扱い不可（現行ティア相当: ${effectiveTier}）`
+      });
+    }
+    return issues;
+  }
+
+  if (teamEntries.length > 0) {
+    issues.push({
+      ruleId: 'WIKI-007',
+      docName,
+      category: 'VerificationFreshness',
+      status: 'WARN',
+      message: `verified が team: アクターのみのため、human-reviewed へ昇格不可（generated.at: ${generatedAtStr}）`
+    });
+  }
+
+  return issues;
+}
+
+function normalizeDocPath(rawPath: string): string {
+  const withoutQuery = rawPath.split('#')[0].split('?')[0].trim();
+  const unified = withoutQuery.replace(/\\/g, '/');
+  const stripped = unified.replace(/^\/+/, '').replace(/^\.\//, '');
+  const parts = stripped.split('/');
+  const resolved: string[] = [];
+  for (const p of parts) {
+    if (!p || p === '.') continue;
+    if (p === '..') {
+      resolved.pop();
+    } else {
+      resolved.push(p);
+    }
+  }
+  return resolved.join('/');
+}
+
+/**
+ * WIKI-008: 置換ポインタ整合チェック (FAIL)
+ * - status: deprecated のファイルで superseded_by が未定義、参照先が存在しない、または循環参照している場合に FAIL とする。
+ */
+export function checkSupersededPointers(docs: LintDocumentInput[]): LintIssue[] {
+  const issues: LintIssue[] = [];
+  const docMap = new Map<string, LintDocumentInput>();
+
+  for (const doc of docs) {
+    const parsed = doc.frontmatter ?? parseFrontmatter(doc.text);
+    const entry: LintDocumentInput = { ...doc, frontmatter: parsed };
+    docMap.set(normalizeDocPath(doc.docName), entry);
+    if (doc.docPath) {
+      docMap.set(normalizeDocPath(doc.docPath), entry);
+    }
+  }
+
+  for (const doc of docs) {
+    const fm = doc.frontmatter ?? parseFrontmatter(doc.text);
+    if (fm.status !== 'deprecated') {
+      continue;
+    }
+
+    const pointer = (fm.superseded_by || '').trim();
+    if (!pointer) {
+      issues.push({
+        ruleId: 'WIKI-008',
+        docName: doc.docName,
+        category: 'SupersededPointer',
+        status: 'FAIL',
+        message: 'status: deprecated ですが superseded_by が未定義です'
+      });
+      continue;
+    }
+
+    if (pointer.startsWith('https://')) {
+      continue;
+    }
+
+    const targetKey = normalizeDocPath(pointer);
+    if (!docMap.has(targetKey)) {
+      issues.push({
+        ruleId: 'WIKI-008',
+        docName: doc.docName,
+        category: 'SupersededPointer',
+        status: 'FAIL',
+        message: `superseded_by の参照先が存在しません: "${pointer}"`
+      });
+      continue;
+    }
+
+    // 循環参照チェック
+    const visited = new Set<string>([normalizeDocPath(doc.docPath || doc.docName)]);
+    let currentKey: string | null = targetKey;
+    while (currentKey) {
+      if (visited.has(currentKey)) {
+        issues.push({
+          ruleId: 'WIKI-008',
+          docName: doc.docName,
+          category: 'SupersededPointer',
+          status: 'FAIL',
+          message: `superseded_by に循環参照を検知しました: "${pointer}"`
+        });
+        break;
+      }
+      visited.add(currentKey);
+      const nextDoc = docMap.get(currentKey);
+      const nextPointer = (nextDoc?.frontmatter?.superseded_by || '').trim();
+      if (!nextPointer || nextPointer.startsWith('https://')) {
+        currentKey = null;
+      } else {
+        const nextKey = normalizeDocPath(nextPointer);
+        currentKey = docMap.has(nextKey) ? nextKey : null;
+      }
+    }
+  }
+
+  return issues;
+}
+
+function isValidPathFormat(target: string): boolean {
+  if (target.startsWith('https://')) return true;
+  if (target.startsWith('/')) return !target.includes('\\');
+  if (target.startsWith('./') || target.startsWith('../')) return !target.includes('\\');
+  return false;
+}
+
+/**
+ * WIKI-009: パス解決統一チェック (WARN)
+ * - フロントマターのパス項目（resource, superseded_by 等）と本文リンクが、
+ *   https: 絶対URL / ルート基準相対パス (/) / 明示的相対パス (./, ../) のいずれかに揃っており、
+ *   ローカル参照先が実在することを確認する。
+ */
+export function checkPathResolution(
+  text: string,
+  docName: string,
+  frontmatter: ParsedFrontmatter,
+  existingPaths: Set<string>
+): LintIssue[] {
+  const issues: LintIssue[] = [];
+  const normalizedExisting = new Set<string>();
+  for (const p of existingPaths) {
+    normalizedExisting.add(normalizeDocPath(p));
+  }
+
+  const checkSingleTarget = (target: string, source: string) => {
+    const trimmed = target.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('mailto:')) {
+      return;
+    }
+
+    if (!isValidPathFormat(trimmed)) {
+      issues.push({
+        ruleId: 'WIKI-009',
+        docName,
+        category: 'PathResolution',
+        status: 'WARN',
+        message: `${source} のパス形式が統一規約（https: または /・./ 始まり）に準拠していません: "${trimmed}"`
+      });
+    }
+
+    if (!trimmed.startsWith('https://') && !trimmed.startsWith('http://')) {
+      const normalized = normalizeDocPath(trimmed);
+      if (normalized && !normalizedExisting.has(normalized)) {
+        issues.push({
+          ruleId: 'WIKI-009',
+          docName,
+          category: 'PathResolution',
+          status: 'WARN',
+          message: `${source} の参照先が存在しません: "${trimmed}"`
+        });
+      }
+    }
+  };
+
+  // フロントマター: resource / superseded_by
+  if (frontmatter.resource) {
+    const resources = Array.isArray(frontmatter.resource)
+      ? frontmatter.resource
+      : [frontmatter.resource];
+    for (const r of resources) {
+      checkSingleTarget(r, 'frontmatter.resource');
+    }
+  }
+  if (frontmatter.superseded_by) {
+    checkSingleTarget(frontmatter.superseded_by, 'frontmatter.superseded_by');
+  }
+
+  // 本文 Markdown リンク
+  const body = stripFrontmatter(text);
+  const linkRegex = /\[([^\]]+)\]\(([^)]*)\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = linkRegex.exec(body)) !== null) {
+    checkSingleTarget(match[2], 'body link');
+  }
+
+  return issues;
+}
+
+/**
+ * ローカルドキュメント集合に対して WIKI-007〜009 を一括実行するヘルパー
+ */
+export function lintLocalDocuments(docs: LintDocumentInput[]): LintIssue[] {
+  const issues: LintIssue[] = [];
+  const existingPaths = new Set<string>();
+  const prepared: LintDocumentInput[] = [];
+
+  for (const doc of docs) {
+    existingPaths.add(doc.docName);
+    if (doc.docPath) existingPaths.add(doc.docPath);
+    prepared.push({
+      ...doc,
+      frontmatter: doc.frontmatter ?? parseFrontmatter(doc.text)
+    });
+  }
+
+  for (const doc of prepared) {
+    const fm = doc.frontmatter!;
+    issues.push(...checkVerificationFreshness(fm, doc.docName));
+    issues.push(...checkPathResolution(doc.text, doc.docName, fm, existingPaths));
+  }
+  issues.push(...checkSupersededPointers(prepared));
+
+  return issues;
+}
+
 export function runFullWikiLint(): LintAuditResult {
   Logger.log('=== LLM Wiki Health & Lint Audit 開始 (SEC-08: Judge by Rule) ===');
   const issues: LintIssue[] = [];
   let scannedCount = 0;
 
-  // WIKI-006 準備: 全マスター名集合と被参照カウンター
+  // WIKI-006 / WIKI-008 / WIKI-009 準備: 全マスター名集合と被参照カウンター
   const validDocNames = new Set(WIKI_DOCS.map(d => d.name));
   const inboundRefCount = new Map<string, number>(WIKI_DOCS.map(d => [d.name, 0]));
+  const parsedDocs: LintDocumentInput[] = [];
 
   for (const doc of WIKI_DOCS) {
     try {
@@ -177,6 +706,12 @@ export function runFullWikiLint(): LintAuditResult {
       const crossRefIssues = checkCrossReferencesInText(text, doc.name, validDocNames, inboundRefCount);
       issues.push(...crossRefIssues);
 
+      // WIKI-007 / WIKI-008 / WIKI-009: OKF v0.3 汎用ライフサイクル規約
+      const fm = parseFrontmatter(text);
+      parsedDocs.push({ docName: doc.name, text, frontmatter: fm });
+      issues.push(...checkVerificationFreshness(fm, doc.name));
+      issues.push(...checkPathResolution(text, doc.name, fm, validDocNames));
+
     } catch (e: any) {
       Logger.log(`[エラー] ${doc.name} の読み込みに失敗: ${e.message}`);
     }
@@ -186,12 +721,18 @@ export function runFullWikiLint(): LintAuditResult {
   const orphanIssues = detectOrphanDocuments(WIKI_DOCS.map(d => d.name), inboundRefCount, EXCLUDED_ORPHAN_DOCS);
   issues.push(...orphanIssues);
 
+  // WIKI-008: 置換ポインタ整合チェック
+  issues.push(...checkSupersededPointers(parsedDocs));
+
   const failCount = issues.filter(i => i.status === 'FAIL').length;
+  const warnCount = issues.filter(i => i.status === 'WARN').length;
   const unknownCount = issues.filter(i => i.status === 'UNKNOWN').length;
 
   let overallStatus: DeterministicStatus = 'PASS';
   if (failCount > 0) {
     overallStatus = 'FAIL';
+  } else if (warnCount > 0) {
+    overallStatus = 'WARN';
   } else if (unknownCount > 0) {
     overallStatus = 'UNKNOWN';
   }
@@ -236,6 +777,24 @@ export function runFullWikiLint(): LintAuditResult {
         ? 'UNKNOWN'
         : 'PASS',
       count: issues.filter(i => i.ruleId === 'WIKI-006').length
+    },
+    {
+      ruleId: 'WIKI-007',
+      name: 'Verification Freshness (OKF v0.3)',
+      status: issues.some(i => i.ruleId === 'WIKI-007' && i.status === 'WARN') ? 'WARN' : 'PASS',
+      count: issues.filter(i => i.ruleId === 'WIKI-007').length
+    },
+    {
+      ruleId: 'WIKI-008',
+      name: 'Superseded Pointer Integrity (OKF v0.3)',
+      status: issues.some(i => i.ruleId === 'WIKI-008' && i.status === 'FAIL') ? 'FAIL' : 'PASS',
+      count: issues.filter(i => i.ruleId === 'WIKI-008').length
+    },
+    {
+      ruleId: 'WIKI-009',
+      name: 'Path Resolution Uniformity (OKF v0.3)',
+      status: issues.some(i => i.ruleId === 'WIKI-009' && i.status === 'WARN') ? 'WARN' : 'PASS',
+      count: issues.filter(i => i.ruleId === 'WIKI-009').length
     }
   ];
 
@@ -243,7 +802,7 @@ export function runFullWikiLint(): LintAuditResult {
   Logger.log('-----------------------------------------');
   Logger.log(`Overall Deterministic Status: [${overallStatus}]`);
   Logger.log(`走査完了ドキュメント数: ${scannedCount} / ${WIKI_DOCS.length}`);
-  Logger.log(`検知イシュー総数: ${issues.length} 件 (FAIL: ${failCount}, UNKNOWN: ${unknownCount})`);
+  Logger.log(`検知イシュー総数: ${issues.length} 件 (FAIL: ${failCount}, WARN: ${warnCount}, UNKNOWN: ${unknownCount})`);
 
   ruleSummaries.forEach(r => {
     Logger.log(`- [${r.status}] ${r.ruleId} ${r.name}: ${r.count} 件`);

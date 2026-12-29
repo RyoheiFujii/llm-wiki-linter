@@ -1,6 +1,6 @@
 import { MasterDoc } from './masters';
 
-export type DeterministicStatus = 'PASS' | 'FAIL' | 'UNKNOWN';
+export type DeterministicStatus = 'PASS' | 'WARN' | 'FAIL' | 'UNKNOWN';
 
 export type LintRuleId =
   | 'WIKI-001'
@@ -8,7 +8,11 @@ export type LintRuleId =
   | 'WIKI-003'
   | 'WIKI-004'
   | 'WIKI-005'
-  | 'WIKI-006';
+  | 'WIKI-006'
+  | 'WIKI-007'
+  | 'WIKI-008'
+  | 'WIKI-009'
+  | 'WIKI-010';
 
 export type RuleCategory =
   | 'BrokenLink'
@@ -17,7 +21,35 @@ export type RuleCategory =
   | 'OpenQuestion'
   | 'LogSizeGuard'
   | 'BrokenCrossReference'
-  | 'OrphanDocument';
+  | 'OrphanDocument'
+  | 'VerificationFreshness'
+  | 'SupersededPointer'
+  | 'PathResolution'
+  | 'FrontmatterPreservation';
+
+export interface VerificationEntry {
+  by: string;
+  at?: string;
+}
+
+export interface ParsedFrontmatter {
+  hasFrontmatter: boolean;
+  raw: string;
+  eol: string;
+  fields: Record<string, unknown>;
+  generated?: { at?: string; [key: string]: unknown };
+  verified?: VerificationEntry[];
+  status?: string;
+  resource?: string | string[];
+  superseded_by?: string;
+}
+
+export interface LintDocumentInput {
+  docName: string;
+  docPath?: string;
+  text: string;
+  frontmatter?: ParsedFrontmatter;
+}
 
 export interface LintIssue {
   ruleId: LintRuleId;

@@ -16,6 +16,12 @@ AGENTS.md #15（SEC-08）「Judge by Rule, Explain by LLM」の原則に準拠�
 | `WIKI-003` | Sensitive Identifier Scan | `UNKNOWN` | 12桁の連続数値など、マイナンバー等の機密識別子候補の検知（文脈確認が必要） |
 | `WIKI-004` | Open Questions & Backlog | `UNKNOWN` | 「【未解決の問い】」「要確認」「TODO」等の未確定事項・宿題の抽出 |
 | `WIKI-005` | log.md Size & Table Bloat Guard | `FAIL` | `log.md` のサイズ上限超過（50,000文字 / 約50KB超）またはテーブル数超過（`tables > 5`）の検知・月次アーカイブ分割アラート |
+| `WIKI-006` | Cross-Reference & Orphan Guard | `FAIL` / `UNKNOWN` | 未登録マスターへのクロスリファレンス（`FAIL`）、および被参照 0 の孤立マスター検出（`UNKNOWN`） |
+| `WIKI-007` | Verification Freshness (OKF v0.3) | `WARN` | `generated.at` に対し `human:` 検証がすべて古い場合（`machine-confirmed` / `unverified` 相当）、または `team:` アクターのみの場合を警告 |
+| `WIKI-008` | Superseded Pointer Integrity (OKF v0.3) | `FAIL` | `status: deprecated` で `superseded_by` 未定義・参照先不在・循環参照を検知 |
+| `WIKI-009` | Path Resolution Uniformity (OKF v0.3) | `WARN` | フロントマター（`resource`, `superseded_by` 等）と本文リンクの形式統一（`https:` / `/` / `./`・`../`）およびローカル参照先の実在確認 |
+| `WIKI-010` | Frontmatter Preservation (Regression) | Test | フロントマター更新前後で未知キー（例: `x-custom-owner`）と値が欠落しないことを `updateFrontmatter` 回帰テストで保証 |
+| `WIKI-011` | Bare CR Normalization | `FAIL` | 単独 CR（`\r` without `\n`）の混入を検知し、LF（`\n`）への正規化を要求 |
 
 ## 開発・ビルドコマンド
 
@@ -25,6 +31,10 @@ npm install
 
 # TypeScript ビルド
 npm run build
+
+# テスト実行（test/linter.test.ts: 17件 / tests/zoma-audit.test.mjs: 5件 / 計22件）
+npm test
+node --test tests/zoma-audit.test.mjs
 
 # デプロイ (clasp push)
 npm run deploy

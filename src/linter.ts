@@ -591,6 +591,20 @@ export function checkPathResolution(
 /**
  * ローカルドキュメント集合に対して WIKI-007〜009 を一括実行するヘルパー
  */
+/**
+ * WIKI-011: 単独 CR (\r without \n) 混入チェック (FAIL)
+ */
+export function checkBareCarriageReturns(text: string, docName: string): LintIssue[] {
+  const matches = text.match(/\r(?!\n)/g);
+  if (!matches || matches.length === 0) return [];
+  return [{
+    ruleId: 'WIKI-011',
+    docName,
+    category: 'BareCarriageReturn',
+    status: 'FAIL',
+    message: `単独の CR (\\r) が ${matches.length} 箇所検出されました。LF (\\n) へ正規化してください。`
+  }];
+}
 export function lintLocalDocuments(docs: LintDocumentInput[]): LintIssue[] {
   const issues: LintIssue[] = [];
   const existingPaths = new Set<string>();
@@ -609,6 +623,7 @@ export function lintLocalDocuments(docs: LintDocumentInput[]): LintIssue[] {
     const fm = doc.frontmatter!;
     issues.push(...checkVerificationFreshness(fm, doc.docName));
     issues.push(...checkPathResolution(doc.text, doc.docName, fm, existingPaths));
+    issues.push(...checkBareCarriageReturns(doc.text, doc.docName));
   }
   issues.push(...checkSupersededPointers(prepared));
 
@@ -795,6 +810,12 @@ export function runFullWikiLint(): LintAuditResult {
       name: 'Path Resolution Uniformity (OKF v0.3)',
       status: issues.some(i => i.ruleId === 'WIKI-009' && i.status === 'WARN') ? 'WARN' : 'PASS',
       count: issues.filter(i => i.ruleId === 'WIKI-009').length
+    },
+    {
+      ruleId: 'WIKI-011',
+      name: 'Bare CR Normalization',
+      status: issues.some(i => i.ruleId === 'WIKI-011' && i.status === 'FAIL') ? 'FAIL' : 'PASS',
+      count: issues.filter(i => i.ruleId === 'WIKI-011').length
     }
   ];
 

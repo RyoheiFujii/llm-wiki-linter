@@ -31,6 +31,13 @@ export const EXCLUDED_ORPHAN_DOCS = [
   'custom-instructions-master.md'
 ];
 
+export const EXCLUDED_OKF_VERSION_DOCS = [
+  'CLAUDE.md'
+];
+
+const ISO8601_TZ_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
+const TOP_LEVEL_TIMESTAMP_KEYS = ['updated', 'created', 'stale_after', 'last_verified'];
+
 /**
  * WIKI-006: 単一ドキュメント本文からクロスリファレンスを抽出・検証し、被参照カウントを加算する
  */
@@ -605,6 +612,95 @@ export function checkBareCarriageReturns(text: string, docName: string): LintIss
     message: `単独の CR (\\r) が ${matches.length} 箇所検出されました。LF (\\n) へ正規化してください。`
   }];
 }
+
+/**
+ * WIKI-012: OKF v0.3 バージョン & タイムゾーン付き ISO 8601 日時検証 (FAIL)
+ * - okf_version が "0.3" であることを確認（CLAUDE.md は除外）
+ * - updated / created / stale_after / last_verified / generated.at / verified[].at / sources[].last_modified
+ *   が存在する場合、タイムゾーンオフセット（+09:00 / Z 等）付きの ISO 8601 形式であることを確認（YYYY-MM-DD のみは NG）
+ */
+export function checkOkfVersionAndTimestamps(
+  frontmatter: ParsedFrontmatter,
+  docName: string,
+  excludedDocs: string[] = EXCLUDED_OKF_VERSION_DOCS
+): LintIssue[] {
+  const baseName = docName.split(/[\\/]/).pop() || docName;
+  if (excludedDocs.includes(baseName)) {
+    return [];
+  }
+
+  const issues: LintIssue[] = [];
+  if (!frontmatter.hasFrontmatter) {
+    issues.push({
+      ruleId: 'WIKI-012',
+      docName,
+      category: 'OkfVersionGuard',
+      status: 'FAIL',
+      message: 'フロントマターが存在しません（okf_version: "0.3" が必要です）。'
+    });
+    return issues;
+  }
+
+  const okfVersion = typeof frontmatter.fields['okf_version'] === 'string'
+    ? String(frontmatter.fields['okf_version']).trim()
+    : '';
+  if (okfVersion !== '0.3') {
+    issues.push({
+      ruleId: 'WIKI-012',
+      docName,
+      category: 'OkfVersionGuard',
+      status: 'FAIL',
+      message: `okf_version が "0.3" ではありません（現在値: "${okfVersion || 'MISSING'}"）。`
+    });
+  }
+
+  const checkTimestampValue = (keyPath: string, value: unknown) => {
+    if (value === undefined || value === null || value === '') return;
+    const str = String(value).trim();
+    if (!ISO8601_TZ_REGEX.test(str)) {
+      issues.push({
+        ruleId: 'WIKI-012',
+        docName,
+        category: 'TimestampOffset',
+        status: 'FAIL',
+        message: `${keyPath} にタイムゾーンオフセット付き ISO 8601 形式（例: +09:00 / Z）が必要です（現在値: "${str}"）。`
+      });
+    }
+  };
+
+  for (const key of TOP_LEVEL_TIMESTAMP_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(frontmatter.fields, key)) {
+      checkTimestampValue(key, frontmatter.fields[key]);
+    }
+  }
+
+  if (frontmatter.generated && frontmatter.generated.at !== undefined) {
+    checkTimestampValue('generated.at', frontmatter.generated.at);
+  }
+
+  if (Array.isArray(frontmatter.verified)) {
+    frontmatter.verified.forEach((entry, idx) => {
+      if (entry.at !== undefined) {
+        checkTimestampValue(`verified[${idx}].at`, entry.at);
+      }
+    });
+  }
+
+  const sourcesRaw = frontmatter.fields['sources'];
+  if (Array.isArray(sourcesRaw)) {
+    sourcesRaw.forEach((entry, idx) => {
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const rec = entry as Record<string, unknown>;
+        if (rec['last_modified'] !== undefined) {
+          checkTimestampValue(`sources[${idx}].last_modified`, rec['last_modified']);
+        }
+      }
+    });
+  }
+
+  return issues;
+}
+
 export function lintLocalDocuments(docs: LintDocumentInput[]): LintIssue[] {
   const issues: LintIssue[] = [];
   const existingPaths = new Set<string>();
@@ -624,6 +720,7 @@ export function lintLocalDocuments(docs: LintDocumentInput[]): LintIssue[] {
     issues.push(...checkVerificationFreshness(fm, doc.docName));
     issues.push(...checkPathResolution(doc.text, doc.docName, fm, existingPaths));
     issues.push(...checkBareCarriageReturns(doc.text, doc.docName));
+    issues.push(...checkOkfVersionAndTimestamps(fm, doc.docName));
   }
   issues.push(...checkSupersededPointers(prepared));
 
@@ -721,11 +818,12 @@ export function runFullWikiLint(): LintAuditResult {
       const crossRefIssues = checkCrossReferencesInText(text, doc.name, validDocNames, inboundRefCount);
       issues.push(...crossRefIssues);
 
-      // WIKI-007 / WIKI-008 / WIKI-009: OKF v0.3 汎用ライフサイクル規約
+      // WIKI-007 / WIKI-008 / WIKI-009 / WIKI-012: OKF v0.3 汎用ライフサイクル規約
       const fm = parseFrontmatter(text);
       parsedDocs.push({ docName: doc.name, text, frontmatter: fm });
       issues.push(...checkVerificationFreshness(fm, doc.name));
       issues.push(...checkPathResolution(text, doc.name, fm, validDocNames));
+      issues.push(...checkOkfVersionAndTimestamps(fm, doc.name));
 
     } catch (e: any) {
       Logger.log(`[エラー] ${doc.name} の読み込みに失敗: ${e.message}`);
@@ -816,6 +914,12 @@ export function runFullWikiLint(): LintAuditResult {
       name: 'Bare CR Normalization',
       status: issues.some(i => i.ruleId === 'WIKI-011' && i.status === 'FAIL') ? 'FAIL' : 'PASS',
       count: issues.filter(i => i.ruleId === 'WIKI-011').length
+    },
+    {
+      ruleId: 'WIKI-012',
+      name: 'OKF v0.3 Version & Timezone Timestamp Guard',
+      status: issues.some(i => i.ruleId === 'WIKI-012' && i.status === 'FAIL') ? 'FAIL' : 'PASS',
+      count: issues.filter(i => i.ruleId === 'WIKI-012').length
     }
   ];
 

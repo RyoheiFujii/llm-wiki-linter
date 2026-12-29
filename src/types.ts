@@ -13,7 +13,8 @@ export type LintRuleId =
   | 'WIKI-008'
   | 'WIKI-009'
   | 'WIKI-010'
-  | 'WIKI-011';
+  | 'WIKI-011'
+  | 'WIKI-012';
 
 export type RuleCategory =
   | 'BrokenLink'
@@ -27,7 +28,9 @@ export type RuleCategory =
   | 'SupersededPointer'
   | 'PathResolution'
   | 'FrontmatterPreservation'
-  | 'BareCarriageReturn';
+  | 'BareCarriageReturn'
+  | 'OkfVersionGuard'
+  | 'TimestampOffset';
 
 export interface VerificationEntry {
   by: string;

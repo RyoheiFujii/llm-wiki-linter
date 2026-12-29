@@ -26,6 +26,7 @@ function loadLinterFunctions() {
     checkVerificationFreshness: sandbox.checkVerificationFreshness,
     checkSupersededPointers: sandbox.checkSupersededPointers,
     checkPathResolution: sandbox.checkPathResolution,
+    checkOkfVersionAndTimestamps: sandbox.checkOkfVersionAndTimestamps,
     lintLocalDocuments: sandbox.lintLocalDocuments
   };
 }
@@ -38,7 +39,8 @@ const {
   updateFrontmatter,
   checkVerificationFreshness,
   checkSupersededPointers,
-  checkPathResolution
+  checkPathResolution,
+  checkOkfVersionAndTimestamps
 } = loadLinterFunctions();
 
 test('WIKI-006: 存在しない about-dummy-notfound.md を検知して BrokenCrossReference (FAIL) を起票する', () => {
@@ -323,4 +325,85 @@ test('WIKI-010 異常系/境界: CR単体改行のフロントマターでも未
   assert.equal(fm.fields['okf_version'], '0.3');
   assert.equal(fm.fields['x-custom-owner'], 'kept');
   assert.match(updated, /Body text$/);
+});
+
+// ============================================================
+// WIKI-012: OKF v0.3 バージョン & タイムゾーン付き日時検証 (FAIL)
+// ============================================================
+
+test('WIKI-012 正常系: okf_version "0.3" かつ全日時キーがタイムゾーン付き ISO 8601 の場合は PASS', () => {
+  const md = [
+    '---',
+    'okf_version: "0.3"',
+    'updated: "2026-12-30T08:00:00+09:00"',
+    'stale_after: "2027-01-30T00:00:00+09:00"',
+    'sources:',
+    '  - name: "raw.csv"',
+    '    last_modified: "2026-12-01T00:00:00Z"',
+    '---',
+    'Body'
+  ].join('\n');
+  const fm = parseFrontmatter(md);
+  const issues = checkOkfVersionAndTimestamps(fm, 'about-car.md');
+  assert.equal(issues.length, 0);
+});
+
+test('WIKI-012 異常系: okf_version が "0.2" または欠落の場合は OkfVersionGuard (FAIL)', () => {
+  const md02 = '---\nokf_version: "0.2"\n---\nBody';
+  const issues02 = checkOkfVersionAndTimestamps(parseFrontmatter(md02), 'about-car.md');
+  assert.equal(issues02.length, 1);
+  assert.equal(issues02[0].ruleId, 'WIKI-012');
+  assert.equal(issues02[0].category, 'OkfVersionGuard');
+  assert.equal(issues02[0].status, 'FAIL');
+
+  const mdMissing = '---\ntitle: Sample\n---\nBody';
+  const issuesMissing = checkOkfVersionAndTimestamps(parseFrontmatter(mdMissing), 'about-car.md');
+  assert.equal(issuesMissing.length, 1);
+  assert.equal(issuesMissing[0].ruleId, 'WIKI-012');
+  assert.equal(issuesMissing[0].category, 'OkfVersionGuard');
+  assert.equal(issuesMissing[0].status, 'FAIL');
+});
+
+test('WIKI-012 異常系: updated が YYYY-MM-DD のみ（TZなし）の場合は TimestampOffset (FAIL)', () => {
+  const md = '---\nokf_version: "0.3"\nupdated: "2026-11-01"\n---\nBody';
+  const issues = checkOkfVersionAndTimestamps(parseFrontmatter(md), 'about-car.md');
+  assert.equal(issues.length, 1);
+  assert.equal(issues[0].ruleId, 'WIKI-012');
+  assert.equal(issues[0].category, 'TimestampOffset');
+  assert.equal(issues[0].status, 'FAIL');
+  assert.match(issues[0].message, /updated/);
+});
+
+test('WIKI-012 異常系: stale_after がタイムゾーンオフセットなし ISO 8601 の場合は FAIL', () => {
+  const md = '---\nokf_version: "0.3"\nstale_after: "2026-12-30T09:00:00"\n---\nBody';
+  const issues = checkOkfVersionAndTimestamps(parseFrontmatter(md), 'about-car.md');
+  assert.equal(issues.length, 1);
+  assert.equal(issues[0].ruleId, 'WIKI-012');
+  assert.equal(issues[0].category, 'TimestampOffset');
+  assert.equal(issues[0].status, 'FAIL');
+  assert.match(issues[0].message, /stale_after/);
+});
+
+test('WIKI-012 異常系: sources[].last_modified が日付のみの場合は FAIL', () => {
+  const md = [
+    '---',
+    'okf_version: "0.3"',
+    'sources:',
+    '  - name: "raw.csv"',
+    '    last_modified: "2026-12-01"',
+    '---',
+    'Body'
+  ].join('\n');
+  const issues = checkOkfVersionAndTimestamps(parseFrontmatter(md), 'about-car.md');
+  assert.equal(issues.length, 1);
+  assert.equal(issues[0].ruleId, 'WIKI-012');
+  assert.equal(issues[0].category, 'TimestampOffset');
+  assert.equal(issues[0].status, 'FAIL');
+  assert.match(issues[0].message, /sources\[0\]\.last_modified/);
+});
+
+test('WIKI-012 境界系: CLAUDE.md は対象外としてエラーなし', () => {
+  const md = '@AGENTS.md\n';
+  const issues = checkOkfVersionAndTimestamps(parseFrontmatter(md), 'CLAUDE.md');
+  assert.equal(issues.length, 0);
 });
